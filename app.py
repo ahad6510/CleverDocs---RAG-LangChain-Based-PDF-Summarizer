@@ -7,6 +7,7 @@ import shutil
 import hashlib
 import urllib.parse
 from datetime import date
+from difflib import SequenceMatcher
 from dotenv import load_dotenv
 import pdfplumber
 import pymupdf
@@ -39,9 +40,16 @@ SUMMARY_TRIGGERS = (
     "give me the gist", "brief me on"
 )
 
+SUMMARY_ROOTS = ("summarize", "summarise", "summary", "overview", "tldr", "recap")
+
 EXHAUSTIVE_TRIGGERS = (
     "all ", "every ", "list all", "complete list", "full list",
     "entire ", "extract all", "each ", "everything about", "show all"
+)
+
+COMPARISON_TRIGGERS = (
+    "compare", "comparison", "difference between", "differences between",
+    " vs ", " vs.", "versus"
 )
 
 GENERIC_STOP_WORDS = {
@@ -52,7 +60,8 @@ GENERIC_STOP_WORDS = {
     "who", "where", "when", "why", "how", "are", "is", "was", "were", "does", "did", "have",
     "has", "summarize", "summarise", "summary", "overview", "explain", "describe", "only",
     "main", "key", "points", "takeaways", "items", "details", "content", "contents", "inside",
-    "each", "there", "here", "any", "into", "onto", "also", "need", "want"
+    "each", "there", "here", "any", "into", "onto", "also", "need", "want", "now", "questions",
+    "question", "compare", "comparison", "difference", "differences", "versus"
 }
 
 def get_global_quota():
@@ -299,12 +308,12 @@ def get_pdf_documents(pdf_docs):
                             "body_size": body_size
                         })
 
-            # 2. Local RapidOCR Fallback (for scanned/image-only PDFs)
+            # 2. Local RapidOCR Fallback at 200 DPI (for scanned/image-only PDFs)
             if not file_docs and pymupdf_doc is not None:
                 try:
                     for page_num in range(len(pymupdf_doc)):
                         page = pymupdf_doc.load_page(page_num)
-                        pix = page.get_pixmap(colorspace=pymupdf.csRGB)
+                        pix = page.get_pixmap(dpi=200, colorspace=pymupdf.csRGB)
                         img_array = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w, pix.n)
 
                         ocr_results, _ = ocr_reader(img_array)
@@ -359,20 +368,51 @@ def get_vectorstore(doc_chunks):
     embeddings = get_embeddings()
     return FAISS.from_documents(documents=doc_chunks, embedding=embeddings)
 
+def get_file_manifest(uploaded_files, all_pages):
+    counts = {}
+    for p in all_pages:
+        counts[p["source"]] = counts.get(p["source"], 0) + 1
+    if not uploaded_files:
+        return "Unknown"
+    return ", ".join(f"{f} ({counts.get(f, '?')} pages)" for f in uploaded_files)
+
 # --- UNIVERSAL 3-MODE RETRIEVAL ROUTER ---
 def _norm(text):
     return re.sub(r"[^a-z0-9\s]", " ", text.lower()).strip()
 
-def _extract_topic_terms(text):
+def _is_fuzzy_summary_word(word):
+    if len(word) < 5:
+        return False
+    return any(SequenceMatcher(None, word, root).ratio() >= 0.80 for root in SUMMARY_ROOTS)
+
+def _extract_topic_terms(text, excluded_files=None):
+    file_tokens = set()
+    if excluded_files:
+        for f in excluded_files:
+            file_tokens.update(_norm(os.path.splitext(f)[0]).split())
     terms = []
     for w in _norm(text).split():
-        if w in GENERIC_STOP_WORDS:
+        if w in GENERIC_STOP_WORDS or _is_fuzzy_summary_word(w) or w in file_tokens:
             continue
         if w.isdigit() or len(w) > 2:
             stemmed = w[:-1] if (not w.isdigit() and w.endswith("s") and len(w) > 4) else w
             if stemmed not in terms:
                 terms.append(stemmed)
     return terms
+
+def split_subqueries(prompt):
+    """Split multi-question messages (including jammed boundaries like 'PDF.Now' or 'charge?Compare')."""
+    parts = re.split(r"(?<=[A-Za-z0-9\)]{2}[.?!])(?=[A-Z][a-z])", prompt)
+    refined = []
+    for p in parts:
+        for s in re.split(r"(?<=\?)\s+|\n+", p):
+            s = s.strip()
+            if s:
+                refined.append(s)
+    meaningful = [s for s in refined if len(s.split()) >= 3]
+    if len(meaningful) >= 2:
+        return meaningful
+    return [prompt.strip()]
 
 def detect_mentioned_files(query, uploaded_files):
     q_lower = query.lower()
@@ -386,29 +426,41 @@ def detect_mentioned_files(query, uploaded_files):
 
 def is_summary_query(query):
     q = query.lower()
-    return any(trigger in q for trigger in SUMMARY_TRIGGERS)
+    if any(trigger in q for trigger in SUMMARY_TRIGGERS):
+        return True
+    return any(_is_fuzzy_summary_word(w) for w in _norm(q).split())
 
 def is_exhaustive_query(query):
     q = query.lower()
     return any(trigger in q for trigger in EXHAUSTIVE_TRIGGERS)
 
-def format_block(source, page, text):
-    return f"--- DOCUMENT: {source} | PAGE: {page} ---\n{text}"
+def is_comparison_query(query):
+    q = query.lower()
+    return any(trigger in q for trigger in COMPARISON_TRIGGERS)
 
-def build_balanced_summary_context(candidate_pages, max_chars=MAX_CONTEXT_CHARS):
-    """Distribute context budget evenly across all candidate PDFs, sampling start-to-end when large."""
+def format_block(source, page, text):
+    return (
+        f"=== START DOCUMENT: {source} | PAGE: {page} ===\n"
+        f"{text}\n"
+        f"=== END DOCUMENT: {source} | PAGE: {page} ==="
+    )
+
+def build_balanced_summary_blocks(candidate_pages, max_chars=MAX_CONTEXT_CHARS):
+    """Distribute context evenly across PDFs; prioritize substantive pages and truncate rather than skip."""
     by_file = {}
     for p in candidate_pages:
         by_file.setdefault(p["source"], []).append(p)
-
     for fname in by_file:
         by_file[fname].sort(key=lambda x: x["page"])
 
     total_all = sum(len(p["text"]) for p in candidate_pages)
     if total_all <= max_chars:
-        blocks = [format_block(p["source"], p["page"], p["text"]) for p in candidate_pages]
+        blocks = [
+            ((p["source"], p["page"], "full"), format_block(p["source"], p["page"], p["text"]))
+            for p in candidate_pages
+        ]
         note = f"Complete content provided: all {len(candidate_pages)} readable page(s) across {len(by_file)} document(s)."
-        return "\n\n".join(blocks), note
+        return blocks, note
 
     # Allocate budget fairly with unused-budget redistribution from shorter PDFs
     file_sizes = {f: sum(len(p["text"]) for p in plist) for f, plist in by_file.items()}
@@ -439,60 +491,69 @@ def build_balanced_summary_context(candidate_pages, max_chars=MAX_CONTEXT_CHARS)
             chosen = plist
             coverage_parts.append(f"{fname}: all {len(plist)} page(s)")
         else:
-            # Always keep first & last page, then evenly sample interior pages until budget fills
-            chosen_indices = []
-            used = 0
-            order = [0]
-            if len(plist) > 1:
-                order.append(len(plist) - 1)
-            mid_indices = list(range(1, len(plist) - 1))
-            # Pick evenly spread interior pages in multi-pass order
+            # Defer near-empty trailing boilerplate pages (<120 chars) behind substantive pages
+            sub_indices = [i for i, p in enumerate(plist) if len(p["text"].strip()) >= 120]
+            tiny_indices = [i for i, p in enumerate(plist) if len(p["text"].strip()) < 120]
+            if not sub_indices:
+                sub_indices = list(range(len(plist)))
+                tiny_indices = []
+
+            order = [sub_indices[0]]
+            if len(sub_indices) > 1:
+                order.append(sub_indices[-1])
+            mid_indices = sub_indices[1:-1]
             if mid_indices:
-                step_order = []
                 queue = [(0, len(mid_indices) - 1)]
                 while queue:
                     lo, hi = queue.pop(0)
                     if lo > hi:
                         continue
                     mid = (lo + hi) // 2
-                    step_order.append(mid_indices[mid])
+                    order.append(mid_indices[mid])
                     queue.append((lo, mid - 1))
                     queue.append((mid + 1, hi))
-                order.extend(step_order)
+            order.extend(tiny_indices)
 
+            chosen_map = {}
+            used = 0
+            truncated_pages = []
             for idx in order:
+                if used >= budget:
+                    break
                 p_text = plist[idx]["text"]
-                if used + len(p_text) <= budget:
-                    chosen_indices.append(idx)
+                remaining = budget - used
+                if len(p_text) <= remaining:
+                    chosen_map[idx] = p_text
                     used += len(p_text)
-                elif not chosen_indices:
-                    # Single giant page: take truncated excerpt
-                    chosen_indices.append(idx)
-                    used += budget
+                elif remaining >= 400 and len(p_text.strip()) >= 120:
+                    chosen_map[idx] = p_text[:remaining] + "\n...[truncated]"
+                    used += remaining
+                    truncated_pages.append(plist[idx]["page"])
                     break
 
-            chosen_indices.sort()
-            chosen = []
-            for idx in chosen_indices:
-                p = plist[idx]
-                text = p["text"]
-                if len(chosen_indices) == 1 and len(text) > budget:
-                    text = text[:budget] + "\n...[truncated]"
-                chosen.append({**p, "text": text})
-            page_nums = ", ".join(str(p["page"]) for p in chosen)
-            coverage_parts.append(f"{fname}: sampled pages [{page_nums}] of {len(plist)} total")
+            chosen = [{**plist[idx], "text": chosen_map[idx]} for idx in sorted(chosen_map.keys())]
+            page_nums = ", ".join(
+                f"{p['page']}*" if p["page"] in truncated_pages else str(p["page"]) for p in chosen
+            )
+            trunc_note = " (*truncated)" if truncated_pages else ""
+            coverage_parts.append(f"{fname}: pages [{page_nums}]{trunc_note} of {len(plist)} total")
 
         for p in chosen:
-            selected_blocks.append(format_block(p["source"], p["page"], p["text"]))
+            selected_blocks.append(
+                ((p["source"], p["page"], "full"), format_block(p["source"], p["page"], p["text"]))
+            )
 
     note = "Partial coverage due to size limits — " + "; ".join(coverage_parts) + "."
-    return "\n\n".join(selected_blocks), note
+    return selected_blocks, note
 
-def find_section_pages(candidate_pages, query):
-    """Locate matching section(s) via layout headings and expand forward until the next peer heading."""
-    topic_terms = _extract_topic_terms(query)
+def find_section_pages(candidate_pages, query, excluded_files=None):
+    """Locate matching section(s) using phrase + layout heading scoring; prevents stray single-word hits."""
+    topic_terms = _extract_topic_terms(query, excluded_files=excluded_files)
     if not topic_terms:
         return []
+
+    bigrams = [f"{topic_terms[i]} {topic_terms[i + 1]}" for i in range(len(topic_terms) - 1)]
+    min_hits = 1 if len(topic_terms) == 1 else 2
 
     by_file = {}
     for p in candidate_pages:
@@ -504,93 +565,105 @@ def find_section_pages(candidate_pages, query):
     seen_keys = set()
 
     for fname, plist in by_file.items():
-        best_idx = None
-        best_score = 0.0
-        best_heading = None
+        candidates = []
 
         for idx, pg in enumerate(plist):
-            # Score extracted layout headings (primary signal on digital PDFs)
+            best_pg_score = 0.0
+            best_pg_heading = None
+
             for h in pg.get("headings", []):
                 h_norm = _norm(h["text"])
-                term_hits = sum(1 for t in topic_terms if t in h_norm)
+                term_hits = sum(1 for t in topic_terms if re.search(rf"\b{re.escape(t)}", h_norm))
+                phrase_hits = sum(1 for bg in bigrams if bg in h_norm)
                 if term_hits == 0:
                     continue
-                score = term_hits * 10.0
+                if phrase_hits == 0 and term_hits < min_hits and len(h_norm.split()) > 3:
+                    continue
+                score = term_hits * 10.0 + phrase_hits * 15.0
                 if h.get("enlarged"):
                     score += 4.0 + max(0.0, h["size"] - pg.get("body_size", 10.0))
                 if h.get("y_ratio", 1.0) < 0.25:
                     score += 2.0
-                if score > best_score:
-                    best_score = score
-                    best_idx = idx
-                    best_heading = h
+                if score > best_pg_score:
+                    best_pg_score = score
+                    best_pg_heading = h
 
-            # Secondary fallback: top 4 lines for scanned/flat-font PDFs
-            top_lines = " ".join(pg["text"].splitlines()[:4])
-            top_norm = _norm(top_lines)
-            top_hits = sum(1 for t in topic_terms if t in top_norm)
-            if top_hits > 0:
-                score = top_hits * 6.0
-                if score > best_score:
-                    best_score = score
-                    best_idx = idx
-                    best_heading = None
+            # Secondary fallback for scanned/flat-font PDFs: top 5 lines
+            if best_pg_score == 0.0:
+                top_lines = " ".join(pg["text"].splitlines()[:5])
+                top_norm = _norm(top_lines)
+                top_hits = sum(1 for t in topic_terms if re.search(rf"\b{re.escape(t)}", top_norm))
+                top_phrase = sum(1 for bg in bigrams if bg in top_norm)
+                if top_phrase > 0 or top_hits >= min_hits:
+                    best_pg_score = top_hits * 6.0 + top_phrase * 12.0
 
-        if best_idx is None or best_score < 6.0:
+            if best_pg_score >= 10.0 or (len(topic_terms) == 1 and best_pg_score >= 6.0):
+                candidates.append((best_pg_score, idx, best_pg_heading))
+
+        if not candidates:
             continue
 
-        # Expand forward to include all contiguous pages of the matched section
-        section_slice = [plist[best_idx]]
-        if best_heading and best_heading.get("enlarged"):
-            boundary_size = best_heading["size"] - 0.8
-            for idx in range(best_idx + 1, len(plist)):
-                next_pg = plist[idx]
-                starts_new_section = any(
-                    h.get("enlarged") and h["size"] >= boundary_size and h.get("y_ratio", 1.0) < 0.30
-                    for h in next_pg.get("headings", [])
-                )
-                if starts_new_section:
-                    break
-                section_slice.append(next_pg)
-        else:
-            # Flat/scanned PDF fallback: include pages matching topic terms + immediate neighbors
-            for idx in range(best_idx + 1, min(len(plist), best_idx + 4)):
-                p_norm = _norm(plist[idx]["text"])
-                if any(t in p_norm for t in topic_terms):
-                    section_slice.append(plist[idx])
+        candidates.sort(key=lambda x: -x[0])
+        top_score = candidates[0][0]
+        picked = (
+            [c for c in candidates if c[0] >= max(10.0, top_score * 0.60)][:2]
+            if len(candidates) > 1 else [candidates[0]]
+        )
 
-        for pg in section_slice:
-            key = (pg["source"], pg["page"])
-            if key not in seen_keys:
-                seen_keys.add(key)
-                matched_pages.append(pg)
+        for _, best_idx, best_heading in picked:
+            section_slice = [plist[best_idx]]
+            if best_heading and best_heading.get("enlarged"):
+                boundary_size = best_heading["size"] - 0.8
+                for idx in range(best_idx + 1, len(plist)):
+                    next_pg = plist[idx]
+                    starts_new_section = any(
+                        h.get("enlarged") and h["size"] >= boundary_size and h.get("y_ratio", 1.0) < 0.30
+                        for h in next_pg.get("headings", [])
+                    )
+                    if starts_new_section:
+                        break
+                    section_slice.append(next_pg)
+            else:
+                for idx in range(best_idx + 1, min(len(plist), best_idx + 4)):
+                    p_norm = _norm(plist[idx]["text"])
+                    if any(re.search(rf"\b{re.escape(t)}", p_norm) for t in topic_terms):
+                        section_slice.append(plist[idx])
 
+            for pg in section_slice:
+                key = (pg["source"], pg["page"])
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    matched_pages.append(pg)
+
+    matched_pages.sort(key=lambda x: (x["source"], x["page"]))
     return matched_pages
 
-def retrieve_context(user_prompt, vectorstore, all_pages, uploaded_files):
+def _retrieve_single_blocks(user_prompt, vectorstore, all_pages, uploaded_files, max_chars):
     mentioned_files = detect_mentioned_files(user_prompt, uploaded_files)
     candidate_pages = [p for p in all_pages if not mentioned_files or p["source"] in mentioned_files]
-    topic_terms = _extract_topic_terms(user_prompt)
+    topic_terms = _extract_topic_terms(user_prompt, excluded_files=mentioned_files)
 
     summary_flag = is_summary_query(user_prompt)
     exhaustive_flag = is_exhaustive_query(user_prompt)
+    comparison_flag = is_comparison_query(user_prompt)
 
-    # MODE 1: Global / Multi-PDF Summary (no narrow sub-topic specified)
-    if candidate_pages and summary_flag and len(topic_terms) <= 1:
-        return build_balanced_summary_context(candidate_pages, MAX_CONTEXT_CHARS)
+    # MODE 1: Global or single-file summary (handles typos like "ummarize only ticket01.pdf")
+    if candidate_pages and summary_flag and len(topic_terms) == 0:
+        return build_balanced_summary_blocks(candidate_pages, max_chars)
 
-    # MODE 2: Section-Aware Exhaustive / Topic-Summary Retrieval
+    # MODE 2: Layout-aware exhaustive / topic-summary retrieval
     if candidate_pages and (exhaustive_flag or summary_flag) and topic_terms:
-        sec_pages = find_section_pages(candidate_pages, user_prompt)
+        sec_pages = find_section_pages(candidate_pages, user_prompt, excluded_files=mentioned_files)
         if sec_pages:
             total_chars = sum(len(p["text"]) for p in sec_pages)
-            if total_chars <= MAX_CONTEXT_CHARS:
-                blocks = [format_block(p["source"], p["page"], p["text"]) for p in sec_pages]
-                page_refs = ", ".join(f"{p['source']} p.{p['page']}" for p in sec_pages)
-                note = f"Complete matched section pages provided: {page_refs}."
-                return "\n\n".join(blocks), note
+            if total_chars <= max_chars:
+                blocks = [
+                    ((p["source"], p["page"], "full"), format_block(p["source"], p["page"], p["text"]))
+                    for p in sec_pages
+                ]
+                refs = ", ".join(f"{p['source']} p.{p['page']}" for p in sec_pages)
+                return blocks, f"Complete matched section pages provided: [{refs}]."
             else:
-                # Token-safe selection prioritizing best-matching pages in reading order
                 scored = []
                 for p in sec_pages:
                     p_norm = _norm(p["text"])
@@ -606,87 +679,174 @@ def retrieve_context(user_prompt, vectorstore, all_pages, uploaded_files):
                     key = (p["source"], p["page"])
                     if key in selected_keys:
                         continue
-                    if used + len(p["text"]) <= MAX_CONTEXT_CHARS:
+                    if used + len(p["text"]) <= max_chars:
                         selected.append(p)
                         selected_keys.add(key)
                         used += len(p["text"])
 
                 selected.sort(key=lambda x: (x["source"], x["page"]))
-                blocks = [format_block(p["source"], p["page"], p["text"]) for p in selected]
+                blocks = [
+                    ((p["source"], p["page"], "full"), format_block(p["source"], p["page"], p["text"]))
+                    for p in selected
+                ]
                 inc_refs = ", ".join(f"{p['source']} p.{p['page']}" for p in selected)
                 all_refs = ", ".join(f"{p['source']} p.{p['page']}" for p in sec_pages)
-                note = (
-                    f"Partial section coverage due to context size limit. "
-                    f"Included: [{inc_refs}] out of matched pages: [{all_refs}]."
-                )
-                return "\n\n".join(blocks), note
+                return blocks, f"Partial section coverage — included [{inc_refs}] of matched [{all_refs}]."
 
-    # MODE 3: Hybrid Retrieval (FAISS semantic search + exact lexical matches)
-    search_k = 14 if (summary_flag or exhaustive_flag) else 10
+    # Comparison boost: if comparing parts of a short PDF (<=4 pages), include all its pages
+    if candidate_pages and comparison_flag and topic_terms:
+        by_file = {}
+        for p in candidate_pages:
+            by_file.setdefault(p["source"], []).append(p)
+        file_scores = []
+        for fname, plist in by_file.items():
+            combined_norm = _norm(" ".join(p["text"] for p in plist))
+            stem_bonus = 3 if any(t in _norm(fname) for t in topic_terms) else 0
+            hits = sum(1 for t in topic_terms if re.search(rf"\b{re.escape(t)}", combined_norm)) + stem_bonus
+            if hits >= 2:
+                file_scores.append((hits, fname, sorted(plist, key=lambda x: x["page"])))
+        if file_scores:
+            file_scores.sort(key=lambda x: -x[0])
+            _, best_fname, best_plist = file_scores[0]
+            if len(best_plist) <= 4 and sum(len(p["text"]) for p in best_plist) <= max_chars:
+                blocks = [
+                    ((p["source"], p["page"], "full"), format_block(p["source"], p["page"], p["text"]))
+                    for p in best_plist
+                ]
+                refs = ", ".join(f"{p['source']} p.{p['page']}" for p in best_plist)
+                return blocks, f"Complete document provided for comparison: [{refs}]."
+
+    # MODE 3: Hybrid lexical-first + FAISS semantic search
+    blocks = []
+    used_chars = 0
+    included_full_pages = set()
+    included_chunk_sigs = set()
+
+    # Reserve top lexical-hit pages first (catches exact IDs, codes, multi-page terms)
+    if candidate_pages and topic_terms:
+        min_lex_hits = 2 if len(topic_terms) >= 3 else 1
+        lex_scored = []
+        for p in candidate_pages:
+            p_norm = _norm(p["text"])
+            hits = sum(1 for t in topic_terms if re.search(rf"\b{re.escape(t)}", p_norm))
+            if hits >= min_lex_hits:
+                lex_scored.append((hits, p))
+        lex_scored.sort(key=lambda x: (-x[0], x[1]["source"], x[1]["page"]))
+
+        lex_budget = int(max_chars * 0.75) if len(lex_scored) > 1 else int(max_chars * 0.65)
+        for _, p in lex_scored[:2]:
+            remaining = lex_budget - used_chars
+            if remaining < 500:
+                break
+            text = p["text"]
+            if len(text) > remaining:
+                text = text[:remaining] + "\n...[truncated]"
+            blocks.append(((p["source"], p["page"], "full"), format_block(p["source"], p["page"], text)))
+            included_full_pages.add((p["source"], p["page"]))
+            used_chars += len(text)
+
+    # Augment with FAISS semantic chunks (skipping pages already included in full)
+    search_k = 12 if (summary_flag or exhaustive_flag) else 8
     faiss_docs = vectorstore.similarity_search(user_prompt, k=search_k)
     if mentioned_files:
         filtered = [d for d in faiss_docs if d.metadata.get("source") in mentioned_files]
         if filtered:
             faiss_docs = filtered
 
-    combined = []
-    seen = set()
-    used_chars = 0
-
     for doc in faiss_docs:
         src = doc.metadata.get("source", "Unknown")
         pg = doc.metadata.get("page", "?")
+        if (src, pg) in included_full_pages:
+            continue
         sig = (src, pg, doc.page_content[:80])
-        if sig in seen:
+        if sig in included_chunk_sigs:
             continue
-        if used_chars + len(doc.page_content) > MAX_CONTEXT_CHARS and combined:
+        if used_chars + len(doc.page_content) > max_chars and blocks:
             continue
-        seen.add(sig)
-        combined.append((src, pg, doc.page_content))
+        included_chunk_sigs.add(sig)
+        blocks.append((sig, format_block(src, pg, doc.page_content)))
         used_chars += len(doc.page_content)
 
-    # Augment with lexical keyword matches from full pages (catches exact IDs, codes, numbers)
-    if candidate_pages and topic_terms and used_chars < MAX_CONTEXT_CHARS - 1000:
-        lexical_hits = []
-        for p in candidate_pages:
-            p_norm = _norm(p["text"])
-            score = sum(1 for t in topic_terms if t in p_norm)
-            if score > 0:
-                lexical_hits.append((score, p))
-        lexical_hits.sort(key=lambda x: (-x[0], x[1]["source"], x[1]["page"]))
-
-        existing_pages = {(s, pg) for s, pg, _ in combined}
-        added = 0
-        for _, p in lexical_hits:
-            if added >= 3:
-                break
-            if (p["source"], p["page"]) in existing_pages:
-                continue
-            excerpt = p["text"]
-            remaining = MAX_CONTEXT_CHARS - used_chars
-            if remaining < 500:
-                break
-            if len(excerpt) > remaining:
-                excerpt = excerpt[:remaining] + "\n...[truncated]"
-            combined.append((p["source"], p["page"], excerpt))
-            existing_pages.add((p["source"], p["page"]))
-            used_chars += len(excerpt)
-            added += 1
-
-    blocks = [format_block(src, pg, text) for src, pg, text in combined]
+    # Summarize exact pages included (never just "X excerpts")
+    page_summary = {}
+    for key, _ in blocks:
+        page_summary.setdefault(key[0], set()).add(key[1])
+    refs = "; ".join(f"{s} pages {sorted(list(pgs))}" for s, pgs in page_summary.items()) or "none"
     note = (
-        f"Retrieved {len(combined)} excerpt(s) via hybrid semantic + keyword search"
+        f"Hybrid search included [{refs}]"
         + (f" (scoped to {', '.join(mentioned_files)})" if mentioned_files else "")
-        + ". This may not include every page of the uploaded document(s)."
+        + ". Pages not listed were not included."
     )
-    return "\n\n".join(blocks), note
+    return blocks, note
 
-# --- STREAMING & VOICE FUNCTIONS ---
+def retrieve_context(user_prompt, vectorstore, all_pages, uploaded_files):
+    subqueries = split_subqueries(user_prompt)
+    if len(subqueries) == 1:
+        blocks, note = _retrieve_single_blocks(
+            subqueries[0], vectorstore, all_pages, uploaded_files, MAX_CONTEXT_CHARS
+        )
+        return "\n\n".join(b for _, b in blocks), note
+
+    # Multi-question prompt: retrieve independently per sub-query with fair budget share
+    per_budget = max(2500, MAX_CONTEXT_CHARS // len(subqueries))
+    merged_blocks = []
+    seen_full = set()
+    seen_sig = set()
+    notes = []
+
+    for i, sq in enumerate(subqueries, 1):
+        blocks, note = _retrieve_single_blocks(sq, vectorstore, all_pages, uploaded_files, per_budget)
+        short_q = sq[:55] + ("..." if len(sq) > 55 else "")
+        notes.append(f"Q{i} ({short_q}): {note}")
+        for key, block_str in blocks:
+            if len(key) == 3 and key[2] == "full":
+                page_id = (key[0], key[1])
+                if page_id in seen_full:
+                    continue
+                seen_full.add(page_id)
+                merged_blocks.append(block_str)
+            else:
+                if (key[0], key[1]) in seen_full or key in seen_sig:
+                    continue
+                seen_sig.add(key)
+                merged_blocks.append(block_str)
+
+    # Enforce hard global cap across merged blocks
+    final_blocks = []
+    used = 0
+    for b in merged_blocks:
+        if used + len(b) > MAX_CONTEXT_CHARS and final_blocks:
+            remaining = MAX_CONTEXT_CHARS - used
+            if remaining >= 400:
+                final_blocks.append(b[:remaining] + "\n...[truncated]")
+            break
+        final_blocks.append(b)
+        used += len(b)
+
+    return "\n\n".join(final_blocks), " | ".join(notes)
+
+# --- STREAMING (WITH <br> SANITIZER) & VOICE FUNCTIONS ---
 def groq_token_stream(stream_obj):
+    buf = ""
+    br_pattern = re.compile(r"<br\s*/?>", re.IGNORECASE)
     for chunk in stream_obj:
-        content = chunk.choices[0].delta.content
-        if content:
-            yield content
+        delta = chunk.choices[0].delta.content if chunk.choices else None
+        if not delta:
+            continue
+        buf += delta
+        buf = br_pattern.sub(" • ", buf)
+        lt_idx = buf.rfind("<")
+        if lt_idx != -1 and len(buf) - lt_idx <= 6:
+            candidate = buf[lt_idx:].lower()
+            if any(tag.startswith(candidate) for tag in ("<br>", "<br/>", "<br />")):
+                if lt_idx > 0:
+                    yield buf[:lt_idx]
+                    buf = buf[lt_idx:]
+                continue
+        yield buf
+        buf = ""
+    if buf:
+        yield br_pattern.sub(" • ", buf)
 
 def transcribe_voice(audio_file):
     audio_bytes = audio_file.getvalue()
@@ -989,9 +1149,11 @@ def main():
                             st.session_state.uploaded_files
                         )
 
-                        uploaded_list = ", ".join(st.session_state.uploaded_files) if st.session_state.uploaded_files else "Unknown"
+                        file_manifest = get_file_manifest(
+                            st.session_state.uploaded_files,
+                            st.session_state.all_pages
+                        )
 
-                        # Keep recent turns brief to resolve pronouns without polluting context or hitting TPM caps
                         history_lines = []
                         for m in st.session_state.messages[-5:-1]:
                             snippet = m["content"].removeprefix("🎙️ ").strip()
@@ -1003,28 +1165,28 @@ def main():
                         system_prompt = """You are CleverDocs, a universal, document-agnostic AI assistant capable of summarizing, analyzing, and answering questions about any type of PDF or multi-PDF collection.
 
 RULES:
-1. MULTI-DOCUMENT AWARENESS & CITATIONS:
-   - Each excerpt is labeled with `--- DOCUMENT: <filename> | PAGE: <page> ---`.
-   - Treat every distinct filename as a separate document. Cite the exact filename and page number inline or in tables, e.g., `(filename.pdf, Page 2)`.
-   - Never claim page numbers are missing when `PAGE:` labels are present.
+1. STRICT PAGE BOUNDARIES & CITATIONS:
+   - Each excerpt is enclosed between `=== START DOCUMENT: <filename> | PAGE: <page> ===` and `=== END DOCUMENT: <filename> | PAGE: <page> ===`.
+   - Always cite the exact filename and page number from those markers, e.g., `(filename.pdf, Page 2)`.
+   - Never cite or extrapolate page numbers outside the markers or beyond each file's stated page count in `Uploaded Files`.
 2. SUMMARIES & OVERVIEWS:
-   - Adapt naturally to whatever the uploaded document(s) actually are (technical, academic, legal, financial, creative, administrative, or mixed) without assuming a fixed document category.
-   - When asked for a summary or overview across multiple uploaded PDFs, cover every distinct document present in the Document Context rather than focusing on only one file.
+   - Adapt naturally to whatever the uploaded document(s) contain without assuming a fixed document category.
+   - When summarizing multiple PDFs, cover every distinct document present in the context.
 3. FACTUAL ACCURACY (NO HALLUCINATIONS):
    - Ground every factual claim strictly in the provided Document Context.
-   - If a specific detail is absent but related information exists, state what is present and clearly note what is not explicitly stated.
+   - If a specific detail is absent but related info exists, state what is present and clearly note what is not explicitly stated.
    - If the topic is unrelated to the uploaded documents, reply: "I could not find the answer to this in the uploaded documents."
 4. ANALYTICAL & EVALUATIVE QUESTIONS:
-   - When asked to analyze, compare, critique, explain, or evaluate content, base every observation and conclusion strictly on the details present in the Document Context without inventing facts.
+   - Base every comparison, analysis, critique, or conclusion strictly on details present in the Document Context without inventing facts.
 5. TRANSPARENT COVERAGE & TOPIC ISOLATION:
-   - Respect the `Retrieval Coverage` note. If only sampled/partial pages were provided, or if numbered items/sections show gaps, explicitly mention what was omitted or missing instead of claiming the list or summary is exhaustive.
-   - Answer only the latest User Question. Use Chat History only to resolve references (e.g., "it", "that section"), and never repeat unrelated tables or lists from earlier turns.
+   - Respect the `Retrieval Coverage` note. If pages were sampled, truncated, or omitted, state what was missing instead of claiming the summary or list is exhaustive.
+   - Answer only the latest User Question (or all sub-questions if multiple are asked). Use Chat History only to resolve pronouns, and never copy unrelated lists from prior turns.
 6. FORMATTING:
-   - Use clean Markdown with bold key terms, concise bullet points, and tables where helpful.
-   - Never use raw HTML tags such as <br> inside Markdown tables."""
+   - Use clean Markdown with bold key terms, concise bullet points, and short single-line values inside table cells (or headings + bullets for multi-point sections).
+   - Never emit raw HTML tags like <br>."""
 
-                        user_payload = f"""=== Uploaded Files ===
-{uploaded_list}
+                        user_payload = f"""=== Uploaded Files (Total Pages) ===
+{file_manifest}
 
 === Retrieval Coverage ===
 {coverage_note}
