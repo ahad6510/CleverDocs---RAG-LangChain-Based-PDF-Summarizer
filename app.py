@@ -1,6 +1,7 @@
 import streamlit as st
 import os
 import re
+import math
 import jwt
 import json
 import shutil
@@ -63,6 +64,19 @@ GENERIC_STOP_WORDS = {
     "each", "there", "here", "any", "into", "onto", "also", "need", "want", "now", "questions",
     "question", "compare", "comparison", "difference", "differences", "versus"
 }
+
+ABBREV_END_RE = re.compile(
+    r"(?:\b(?:dr|mr|ms|mrs|prof|st|vs|no|rs|jr|sr|eg|ie|etc|inc|ltd|fig|ch|sec|pp)|\.[a-z])\.$",
+    re.IGNORECASE
+)
+
+ITEM_LINE_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:Q|Question|Problem|Ex(?:ercise)?|Clause|Rule|Section|Article|Step|Theorem|Def(?:inition)?)\s*#?\d+[\.\):\-]\s+.+"
+    r"|\d{1,3}[\.\)]\s+[A-Z].+"
+    r"|(?:[-*•])\s+.+"
+    r")"
+)
 
 def get_global_quota():
     today = str(date.today())
@@ -401,14 +415,28 @@ def _extract_topic_terms(text, excluded_files=None):
     return terms
 
 def split_subqueries(prompt):
-    """Split multi-question messages (including jammed boundaries like 'PDF.Now' or 'charge?Compare')."""
-    parts = re.split(r"(?<=[A-Za-z0-9\)]{2}[.?!])(?=[A-Z][a-z])", prompt)
+    """Split multi-question messages (jammed like 'PDF.Now' or spaced like 'PDF. Now' or 'charge? Compare')."""
+    rough = re.split(r"\n+", prompt.strip())
     refined = []
-    for p in parts:
-        for s in re.split(r"(?<=\?)\s+|\n+", p):
-            s = s.strip()
-            if s:
-                refined.append(s)
+    for block in rough:
+        block = block.strip()
+        if not block:
+            continue
+        parts = []
+        last = 0
+        for m in re.finditer(r"([A-Za-z0-9\)]{2}[.?!])\s*(?=[A-Z][a-z])", block):
+            end_pos = m.end(1)
+            prefix = block[last:end_pos]
+            punct = m.group(1)[-1]
+            if punct == "." and ABBREV_END_RE.search(prefix.strip()):
+                continue
+            parts.append(prefix.strip())
+            last = m.end()
+        tail = block[last:].strip()
+        if tail:
+            parts.append(tail)
+        refined.extend(p for p in parts if p)
+
     meaningful = [s for s in refined if len(s.split()) >= 3]
     if len(meaningful) >= 2:
         return meaningful
@@ -437,6 +465,62 @@ def is_exhaustive_query(query):
 def is_comparison_query(query):
     q = query.lower()
     return any(trigger in q for trigger in COMPARISON_TRIGGERS)
+
+def extract_query_windows(text, topic_terms, window_lines=2, max_chars=2000):
+    """Pull only matching lines ± window_lines from a long page so multiple pages fit in budget."""
+    lines = text.splitlines()
+    if len(text) <= max_chars or not lines:
+        return text[:max_chars] + ("\n...[truncated]" if len(text) > max_chars else "")
+
+    hit_indices = []
+    for i, line in enumerate(lines):
+        ln = _norm(line)
+        if any(re.search(rf"\b{re.escape(t)}", ln) for t in topic_terms):
+            hit_indices.append(i)
+    if not hit_indices:
+        return text[:max_chars] + ("\n...[truncated]" if len(text) > max_chars else "")
+
+    spans = []
+    for idx in hit_indices:
+        lo = max(0, idx - window_lines)
+        hi = min(len(lines) - 1, idx + window_lines)
+        if spans and lo <= spans[-1][1] + 1:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], hi))
+        else:
+            spans.append((lo, hi))
+
+    chunks = []
+    used = 0
+    for lo, hi in spans:
+        chunk = "\n".join(lines[lo:hi + 1])
+        if used + len(chunk) > max_chars and chunks:
+            break
+        chunks.append(chunk)
+        used += len(chunk) + 6
+
+    out = "\n...\n".join(chunks)
+    if len(out) > max_chars:
+        out = out[:max_chars] + "\n...[truncated]"
+    return out
+
+def extract_compact_items(page_text, headings=None, topic_terms=None, max_fallback_chars=1200):
+    """Extract headings and numbered/labeled/bulleted items so exhaustive queries cover every page."""
+    picked = []
+    seen = set()
+    heading_texts = {h["text"].strip() for h in (headings or [])}
+    for line in page_text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s in heading_texts or ITEM_LINE_RE.match(s):
+            if s not in seen:
+                seen.add(s)
+                picked.append(s)
+    if picked:
+        return "\n".join(picked)
+    if topic_terms:
+        return extract_query_windows(page_text, topic_terms, window_lines=2, max_chars=max_fallback_chars)
+    return page_text[:max_fallback_chars] + ("\n...[truncated]" if len(page_text) > max_fallback_chars else "")
 
 def format_block(source, page, text):
     return (
@@ -664,34 +748,49 @@ def _retrieve_single_blocks(user_prompt, vectorstore, all_pages, uploaded_files,
                 refs = ", ".join(f"{p['source']} p.{p['page']}" for p in sec_pages)
                 return blocks, f"Complete matched section pages provided: [{refs}]."
             else:
-                scored = []
-                for p in sec_pages:
-                    p_norm = _norm(p["text"])
-                    hits = sum(p_norm.count(t) for t in topic_terms)
-                    scored.append((hits, p))
-                scored.sort(key=lambda x: (-x[0], x[1]["source"], x[1]["page"]))
-
-                selected = [sec_pages[0]]
-                used = len(sec_pages[0]["text"])
-                selected_keys = {(sec_pages[0]["source"], sec_pages[0]["page"])}
-
-                for _, p in scored:
-                    key = (p["source"], p["page"])
-                    if key in selected_keys:
-                        continue
-                    if used + len(p["text"]) <= max_chars:
-                        selected.append(p)
-                        selected_keys.add(key)
-                        used += len(p["text"])
-
-                selected.sort(key=lambda x: (x["source"], x["page"]))
-                blocks = [
-                    ((p["source"], p["page"], "full"), format_block(p["source"], p["page"], p["text"]))
-                    for p in selected
-                ]
-                inc_refs = ", ".join(f"{p['source']} p.{p['page']}" for p in selected)
-                all_refs = ", ".join(f"{p['source']} p.{p['page']}" for p in sec_pages)
-                return blocks, f"Partial section coverage — included [{inc_refs}] of matched [{all_refs}]."
+                if exhaustive_flag:
+                    # Keep EVERY matched page using compact item/heading extraction
+                    per_page_cap = max(500, (max_chars - len(sec_pages) * 110) // len(sec_pages))
+                    blocks = []
+                    truncated_any = False
+                    for p in sec_pages:
+                        compact = extract_compact_items(
+                            p["text"],
+                            p.get("headings"),
+                            topic_terms=topic_terms,
+                            max_fallback_chars=per_page_cap
+                        )
+                        if len(compact) > per_page_cap:
+                            compact = compact[:per_page_cap] + "\n...[truncated]"
+                            truncated_any = True
+                        blocks.append((
+                            (p["source"], p["page"], "window", compact[:80]),
+                            format_block(p["source"], p["page"], compact)
+                        ))
+                    refs = ", ".join(f"{p['source']} p.{p['page']}" for p in sec_pages)
+                    status = (
+                        "compact extracted items (some truncated)"
+                        if truncated_any else "compact extracted items from all matched pages"
+                    )
+                    return blocks, f"Partial text ({status}): [{refs}]."
+                else:
+                    # Non-exhaustive: preserve reading order instead of dropping interior pages
+                    selected = []
+                    used = 0
+                    for p in sec_pages:
+                        if used + len(p["text"]) <= max_chars:
+                            selected.append(p)
+                            used += len(p["text"])
+                        elif not selected:
+                            selected.append({**p, "text": p["text"][:max_chars] + "\n...[truncated]"})
+                            break
+                    blocks = [
+                        ((p["source"], p["page"], "full"), format_block(p["source"], p["page"], p["text"]))
+                        for p in selected
+                    ]
+                    inc_refs = ", ".join(f"{p['source']} p.{p['page']}" for p in selected)
+                    all_refs = ", ".join(f"{p['source']} p.{p['page']}" for p in sec_pages)
+                    return blocks, f"Partial section coverage — included [{inc_refs}] of matched [{all_refs}]."
 
     # Comparison boost: if comparing parts of a short PDF (<=4 pages), include all its pages
     if candidate_pages and comparison_flag and topic_terms:
@@ -716,34 +815,49 @@ def _retrieve_single_blocks(user_prompt, vectorstore, all_pages, uploaded_files,
                 refs = ", ".join(f"{p['source']} p.{p['page']}" for p in best_plist)
                 return blocks, f"Complete document provided for comparison: [{refs}]."
 
-    # MODE 3: Hybrid lexical-first + FAISS semantic search
+    # MODE 3: Hybrid IDF-scored lexical + windowed + FAISS semantic search
     blocks = []
     used_chars = 0
     included_full_pages = set()
     included_chunk_sigs = set()
 
-    # Reserve top lexical-hit pages first (catches exact IDs, codes, multi-page terms)
     if candidate_pages and topic_terms:
         min_lex_hits = 2 if len(topic_terms) >= 3 else 1
+        n_pages = max(1, len(candidate_pages))
+        doc_freq = {}
+        for t in topic_terms:
+            df = sum(1 for p in candidate_pages if re.search(rf"\b{re.escape(t)}", _norm(p["text"])))
+            doc_freq[t] = math.log((n_pages + 1) / (df + 1)) + 1.0
+
         lex_scored = []
         for p in candidate_pages:
             p_norm = _norm(p["text"])
-            hits = sum(1 for t in topic_terms if re.search(rf"\b{re.escape(t)}", p_norm))
-            if hits >= min_lex_hits:
-                lex_scored.append((hits, p))
-        lex_scored.sort(key=lambda x: (-x[0], x[1]["source"], x[1]["page"]))
+            matched = [t for t in topic_terms if re.search(rf"\b{re.escape(t)}", p_norm)]
+            if len(matched) >= min_lex_hits:
+                idf_score = sum(doc_freq[t] for t in matched)
+                lex_scored.append((idf_score, len(matched), p))
+        lex_scored.sort(key=lambda x: (-x[0], -x[1], x[2]["source"], x[2]["page"]))
 
-        lex_budget = int(max_chars * 0.75) if len(lex_scored) > 1 else int(max_chars * 0.65)
-        for _, p in lex_scored[:2]:
-            remaining = lex_budget - used_chars
-            if remaining < 500:
-                break
-            text = p["text"]
-            if len(text) > remaining:
-                text = text[:remaining] + "\n...[truncated]"
-            blocks.append(((p["source"], p["page"], "full"), format_block(p["source"], p["page"], text)))
-            included_full_pages.add((p["source"], p["page"]))
-            used_chars += len(text)
+        top_lex = lex_scored[:3]
+        if top_lex:
+            lex_budget = int(max_chars * 0.78)
+            for idx, (_, _, p) in enumerate(top_lex):
+                remaining = lex_budget - used_chars
+                if remaining < 400:
+                    break
+                remaining_pages = len(top_lex) - idx
+                budget_here = min(max(700, remaining // remaining_pages), remaining)
+                if len(p["text"]) <= budget_here:
+                    text = p["text"]
+                    key = (p["source"], p["page"], "full")
+                    included_full_pages.add((p["source"], p["page"]))
+                else:
+                    text = extract_query_windows(
+                        p["text"], topic_terms, window_lines=2, max_chars=budget_here
+                    )
+                    key = (p["source"], p["page"], "window", text[:80])
+                blocks.append((key, format_block(p["source"], p["page"], text)))
+                used_chars += len(text)
 
     # Augment with FAISS semantic chunks (skipping pages already included in full)
     search_k = 12 if (summary_flag or exhaustive_flag) else 8
@@ -767,7 +881,7 @@ def _retrieve_single_blocks(user_prompt, vectorstore, all_pages, uploaded_files,
         blocks.append((sig, format_block(src, pg, doc.page_content)))
         used_chars += len(doc.page_content)
 
-    # Summarize exact pages included (never just "X excerpts")
+    # Summarize exact pages included
     page_summary = {}
     for key, _ in blocks:
         page_summary.setdefault(key[0], set()).add(key[1])
@@ -787,15 +901,21 @@ def retrieve_context(user_prompt, vectorstore, all_pages, uploaded_files):
         )
         return "\n\n".join(b for _, b in blocks), note
 
-    # Multi-question prompt: retrieve independently per sub-query with fair budget share
-    per_budget = max(2500, MAX_CONTEXT_CHARS // len(subqueries))
+    # Weighted budgets for multi-question prompts
+    weights = [
+        1.4 if is_exhaustive_query(sq) else (0.8 if is_comparison_query(sq) else 1.0)
+        for sq in subqueries
+    ]
+    total_w = sum(weights)
+    budgets = [max(2000, int(MAX_CONTEXT_CHARS * (w / total_w))) for w in weights]
+
     merged_blocks = []
     seen_full = set()
     seen_sig = set()
     notes = []
 
     for i, sq in enumerate(subqueries, 1):
-        blocks, note = _retrieve_single_blocks(sq, vectorstore, all_pages, uploaded_files, per_budget)
+        blocks, note = _retrieve_single_blocks(sq, vectorstore, all_pages, uploaded_files, budgets[i - 1])
         short_q = sq[:55] + ("..." if len(sq) > 55 else "")
         notes.append(f"Q{i} ({short_q}): {note}")
         for key, block_str in blocks:
@@ -825,28 +945,47 @@ def retrieve_context(user_prompt, vectorstore, all_pages, uploaded_files):
 
     return "\n\n".join(final_blocks), " | ".join(notes)
 
-# --- STREAMING (WITH <br> SANITIZER) & VOICE FUNCTIONS ---
+# --- STREAMING (WITH <br> & DOUBLE-BULLET SANITIZER) & VOICE FUNCTIONS ---
 def groq_token_stream(stream_obj):
     buf = ""
-    br_pattern = re.compile(r"<br\s*/?>", re.IGNORECASE)
+    br_pattern = re.compile(r"[ \t]*<br\s*/?>[ \t]*", re.IGNORECASE)
+    dup_bullet = re.compile(r"[ \t]*(?:•[ \t]*){2,}")
+    lead_bullet_after = re.compile(r"[ \t]*•[ \t]*([-*])")
+
     for chunk in stream_obj:
         delta = chunk.choices[0].delta.content if chunk.choices else None
         if not delta:
             continue
         buf += delta
         buf = br_pattern.sub(" • ", buf)
+        buf = dup_bullet.sub(" • ", buf)
+        buf = lead_bullet_after.sub(r" \1", buf)
+
+        hold = None
         lt_idx = buf.rfind("<")
         if lt_idx != -1 and len(buf) - lt_idx <= 6:
             candidate = buf[lt_idx:].lower()
             if any(tag.startswith(candidate) for tag in ("<br>", "<br/>", "<br />")):
-                if lt_idx > 0:
-                    yield buf[:lt_idx]
-                    buf = buf[lt_idx:]
-                continue
+                hold = lt_idx
+        if hold is None and buf.rstrip(" \t").endswith("•"):
+            hold = buf.rfind("•")
+            while hold > 0 and buf[hold - 1] in (" ", "\t"):
+                hold -= 1
+
+        if hold is not None:
+            if hold > 0:
+                yield buf[:hold]
+                buf = buf[hold:]
+            continue
+
         yield buf
         buf = ""
+
     if buf:
-        yield br_pattern.sub(" • ", buf)
+        buf = br_pattern.sub(" • ", buf)
+        buf = dup_bullet.sub(" • ", buf)
+        buf = lead_bullet_after.sub(r" \1", buf)
+        yield buf
 
 def transcribe_voice(audio_file):
     audio_bytes = audio_file.getvalue()
@@ -1179,7 +1318,7 @@ RULES:
 4. ANALYTICAL & EVALUATIVE QUESTIONS:
    - Base every comparison, analysis, critique, or conclusion strictly on details present in the Document Context without inventing facts.
 5. TRANSPARENT COVERAGE & TOPIC ISOLATION:
-   - Respect the `Retrieval Coverage` note. If pages were sampled, truncated, or omitted, state what was missing instead of claiming the summary or list is exhaustive.
+   - Respect the `Retrieval Coverage` note. If pages were sampled, truncated, compacted, or omitted, state what was missing instead of claiming the summary or list is exhaustive.
    - Answer only the latest User Question (or all sub-questions if multiple are asked). Use Chat History only to resolve pronouns, and never copy unrelated lists from prior turns.
 6. FORMATTING:
    - Use clean Markdown with bold key terms, concise bullet points, and short single-line values inside table cells (or headings + bullets for multi-point sections).
@@ -1207,10 +1346,13 @@ RULES:
                                 {"role": "system", "content": system_prompt},
                                 {"role": "user", "content": user_payload}
                             ],
-                            temperature=0.2,
+                            temperature=0.0,
                             stream=True
                         )
                         full_response = st.write_stream(groq_token_stream(stream))
+
+                        if any(k in coverage_note.lower() for k in ("partial", "compact", "truncated", "hybrid")):
+                            st.caption(f"Coverage note: {coverage_note}")
 
                         if st.session_state.quota_left > 0:
                             st.session_state.quota_left -= 1
