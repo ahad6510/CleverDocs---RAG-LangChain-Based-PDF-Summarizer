@@ -3,6 +3,7 @@ import os
 import jwt
 import json
 import time
+import shutil
 import hashlib
 import urllib.parse
 from datetime import date
@@ -22,6 +23,7 @@ from streamlit_cookies_controller import CookieController
 # --- GLOBAL SHARED DATABASE FUNCTIONS ---
 DB_FILE = "global_quota.json"
 DAILY_LIMIT = 80
+SESSIONS_DIR = "user_sessions"
 
 def get_global_quota():
     today = str(date.today())
@@ -41,6 +43,67 @@ def update_global_quota(new_quota):
     data = {"date": today, "quota": new_quota}
     with open(DB_FILE, "w") as f:
         json.dump(data, f)
+
+# --- PER-USER PERSISTENCE FUNCTIONS ---
+def get_user_dir(email):
+    user_hash = hashlib.sha256(email.lower().encode()).hexdigest()[:16]
+    path = os.path.join(SESSIONS_DIR, user_hash)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+def save_user_messages(email, messages):
+    path = os.path.join(get_user_dir(email), "messages.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(messages, f, ensure_ascii=False, indent=2)
+
+def save_user_metadata(email, file_status, uploaded_files):
+    path = os.path.join(get_user_dir(email), "metadata.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"file_status": file_status, "uploaded_files": uploaded_files}, f, ensure_ascii=False, indent=2)
+
+def save_user_vectorstore(email, vectorstore):
+    faiss_path = os.path.join(get_user_dir(email), "faiss_index")
+    vectorstore.save_local(faiss_path)
+
+def load_user_workspace(email):
+    user_dir = get_user_dir(email)
+    messages_path = os.path.join(user_dir, "messages.json")
+    meta_path = os.path.join(user_dir, "metadata.json")
+    faiss_path = os.path.join(user_dir, "faiss_index")
+
+    if os.path.exists(messages_path):
+        try:
+            with open(messages_path, "r", encoding="utf-8") as f:
+                st.session_state.messages = json.load(f)
+        except Exception:
+            st.session_state.messages = []
+
+    if os.path.exists(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+                st.session_state.file_status = meta.get("file_status", [])
+                st.session_state.uploaded_files = meta.get("uploaded_files", [])
+        except Exception:
+            pass
+
+    if os.path.exists(faiss_path):
+        try:
+            embeddings = get_embeddings()
+            st.session_state.vectorstore = FAISS.load_local(
+                faiss_path, embeddings, allow_dangerous_deserialization=True
+            )
+        except Exception as e:
+            print(f"Failed to reload FAISS index: {e}")
+
+def clear_user_documents(email):
+    user_dir = get_user_dir(email)
+    faiss_path = os.path.join(user_dir, "faiss_index")
+    meta_path = os.path.join(user_dir, "metadata.json")
+    if os.path.exists(faiss_path):
+        shutil.rmtree(faiss_path, ignore_errors=True)
+    if os.path.exists(meta_path):
+        os.remove(meta_path)
 
 # --- CONFIGURATION ---
 load_dotenv()
@@ -190,12 +253,14 @@ def main():
     if "file_status" not in st.session_state: st.session_state.file_status = []
     if "uploaded_files" not in st.session_state: st.session_state.uploaded_files = []
     if "last_audio_hash" not in st.session_state: st.session_state.last_audio_hash = None
+    if "workspace_loaded" not in st.session_state: st.session_state.workspace_loaded = False
+    if "logged_out" not in st.session_state: st.session_state.logged_out = False
     if "user_email" not in st.session_state: st.session_state.user_email = None
     if "user_name" not in st.session_state: st.session_state.user_name = None
     if "user_picture" not in st.session_state: st.session_state.user_picture = None
 
-    # Restore session from cookies if available
-    if st.session_state.user_email is None and cookies is not None:
+    # Restore session from cookies (CookieController auto-reruns once mounted)
+    if st.session_state.user_email is None and not st.session_state.logged_out and cookies is not None:
         try:
             raw_cookie = cookies.get("cleverdocs_session")
             if raw_cookie:
@@ -208,81 +273,76 @@ def main():
 
     # --- 1. GOOGLE OAUTH GATEKEEPER ---
     if st.session_state.user_email is None:
-        is_oauth_callback = "code" in st.query_params and "state" in st.query_params
+        st.markdown('<div class="neon-text">⚡ CleverDocs</div>', unsafe_allow_html=True)
 
-        if "cookie_sync_done" not in st.session_state and not is_oauth_callback:
-            st.session_state.cookie_sync_done = True
-            st.markdown('<div class="neon-text">⚡ CleverDocs</div>', unsafe_allow_html=True)
-            with st.spinner("Verifying secure connection..."):
-                time.sleep(1.2)
-            st.rerun()
+        if not client_id or not client_secret:
+            st.error("⚠️ System Offline: Missing Google OAuth Credentials in Environment Variables.")
+            st.stop()
 
-        else:
-            st.markdown('<div class="neon-text">⚡ CleverDocs</div>', unsafe_allow_html=True)
+        AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+        TOKEN_URL = "https://oauth2.googleapis.com/token"
+        REFRESH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 
-            if not client_id or not client_secret:
-                st.error("⚠️ System Offline: Missing Google OAuth Credentials in Environment Variables.")
-                st.stop()
+        oauth2 = OAuth2Component(client_id, client_secret, AUTHORIZE_URL, TOKEN_URL, REFRESH_TOKEN_URL, None)
 
-            AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
-            TOKEN_URL = "https://oauth2.googleapis.com/token"
-            REFRESH_TOKEN_URL = "https://oauth2.googleapis.com/token"
+        col1, col2, col3 = st.columns([1, 2, 1])
+        with col2:
+            st.markdown('<div class="login-container">', unsafe_allow_html=True)
+            st.markdown("### Secure Login Required")
+            st.markdown("<p style='color: #a1a1aa; margin-bottom: 20px;'>Sign in to access document analysis tools.</p>", unsafe_allow_html=True)
 
-            oauth2 = OAuth2Component(client_id, client_secret, AUTHORIZE_URL, TOKEN_URL, REFRESH_TOKEN_URL, None)
+            result = None
+            try:
+                result = oauth2.authorize_button(
+                    name="Continue with Google",
+                    icon="https://www.google.com/favicon.ico",
+                    redirect_uri=redirect_uri,
+                    scope="openid email profile",
+                    key="google_login",
+                    use_container_width=True
+                )
+            except Exception as e:
+                st.error(f"⚠️ Auth Error: {str(e)}")
+                st.query_params.clear()
 
-            col1, col2, col3 = st.columns([1, 2, 1])
-            with col2:
-                st.markdown('<div class="login-container">', unsafe_allow_html=True)
-                st.markdown("### Secure Login Required")
-                st.markdown("<p style='color: #a1a1aa; margin-bottom: 20px;'>Sign in to access document analysis tools.</p>", unsafe_allow_html=True)
+            st.markdown('</div>', unsafe_allow_html=True)
 
-                result = None
-                try:
-                    result = oauth2.authorize_button(
-                        name="Continue with Google",
-                        icon="https://www.google.com/favicon.ico",
-                        redirect_uri=redirect_uri,
-                        scope="openid email profile",
-                        key="google_login",
-                        use_container_width=True
-                    )
-                except Exception as e:
-                    st.error(f"⚠️ Auth Error: {str(e)}")
-                    st.query_params.clear()
+            if result and 'token' in result:
+                id_token = result['token']['id_token']
+                decoded = jwt.decode(id_token, options={"verify_signature": False})
 
-                st.markdown('</div>', unsafe_allow_html=True)
+                st.session_state.user_email = decoded.get('email', 'Authorized User')
+                st.session_state.user_picture = decoded.get('picture', 'https://www.w3schools.com/howto/img_avatar.png')
+                st.session_state.logged_out = False
 
-                if result and 'token' in result:
-                    id_token = result['token']['id_token']
-                    decoded = jwt.decode(id_token, options={"verify_signature": False})
+                google_name = decoded.get('name', 'Authorized User')
+                if st.session_state.user_email == "khanahad6510@gmail.com":
+                    st.session_state.user_name = "Abdul Ahad Khan (24BCD002)"
+                else:
+                    st.session_state.user_name = google_name
 
-                    st.session_state.user_email = decoded.get('email', 'Authorized User')
-                    st.session_state.user_picture = decoded.get('picture', 'https://www.w3schools.com/howto/img_avatar.png')
+                if cookies is not None:
+                    try:
+                        session_data = {
+                            "email": st.session_state.user_email,
+                            "name": st.session_state.user_name,
+                            "picture": st.session_state.user_picture
+                        }
+                        encoded_data = urllib.parse.quote(json.dumps(session_data))
+                        # Let the page finish rendering so CookieController actually writes the cookie
+                        cookies.set("cleverdocs_session", encoded_data, max_age=604800, path="/")
+                    except Exception:
+                        pass
 
-                    google_name = decoded.get('name', 'Authorized User')
-                    if st.session_state.user_email == "khanahad6510@gmail.com":
-                        st.session_state.user_name = "Abdul Ahad Khan (24BCD002)"
-                    else:
-                        st.session_state.user_name = google_name
-
-                    if cookies is not None:
-                        try:
-                            session_data = {
-                                "email": st.session_state.user_email,
-                                "name": st.session_state.user_name,
-                                "picture": st.session_state.user_picture
-                            }
-                            encoded_data = urllib.parse.quote(json.dumps(session_data))
-                            cookies.set("cleverdocs_session", encoded_data, max_age=604800, path="/")
-                            time.sleep(0.5)
-                        except Exception:
-                            pass
-
-                    st.query_params.clear()
-                    st.rerun()
+                st.query_params.clear()
 
     # --- 2. MAIN APPLICATION WORKSPACE ---
-    else:
+    if st.session_state.user_email is not None:
+        # Load saved chat + FAISS vectorstore from disk once per page load
+        if not st.session_state.workspace_loaded:
+            load_user_workspace(st.session_state.user_email)
+            st.session_state.workspace_loaded = True
+
         if "quota_left" not in st.session_state:
             st.session_state.quota_left = get_global_quota()
 
@@ -307,6 +367,7 @@ def main():
                     except Exception:
                         pass
 
+                st.session_state.logged_out = True
                 st.session_state.user_email = None
                 st.session_state.user_name = None
                 st.session_state.user_picture = None
@@ -315,10 +376,8 @@ def main():
                 st.session_state.file_status = []
                 st.session_state.uploaded_files = []
                 st.session_state.last_audio_hash = None
-
-                with st.spinner("Closing session..."):
-                    time.sleep(0.5)
-                st.rerun()
+                st.session_state.workspace_loaded = False
+                st.stop()
 
             st.markdown("---")
             st.markdown("<div style='font-size: 0.85rem; color: #a1a1aa; margin-bottom: 5px;'>⚡ Daily API Quota</div>", unsafe_allow_html=True)
@@ -352,6 +411,7 @@ def main():
                             transcript = transcribe_voice(voice_audio)
                             if transcript:
                                 st.session_state.messages.append({"role": "user", "content": f"🎙️ {transcript}"})
+                                save_user_messages(st.session_state.user_email, st.session_state.messages)
                             else:
                                 st.warning("Could not hear anything. Try again.")
                         except Exception as e:
@@ -374,6 +434,15 @@ def main():
                             if documents:
                                 doc_chunks = get_document_chunks(documents)
                                 st.session_state.vectorstore = get_vectorstore(doc_chunks)
+
+                                # Persist FAISS index + file metadata to disk
+                                save_user_vectorstore(st.session_state.user_email, st.session_state.vectorstore)
+                                save_user_metadata(
+                                    st.session_state.user_email,
+                                    st.session_state.file_status,
+                                    st.session_state.uploaded_files
+                                )
+
                                 status.update(label="✅ System Online", state="complete")
                                 st.rerun()
                             else:
@@ -390,6 +459,13 @@ def main():
                             st.markdown(f'<div class="status-box status-success">✅ {f["name"]}<br><small>{f["msg"]}</small></div>', unsafe_allow_html=True)
                         else:
                             st.markdown(f'<div class="status-box status-error">❌ {f["name"]}<br><small>{f["msg"]}</small></div>', unsafe_allow_html=True)
+
+                    if st.button("🗑️ Clear Loaded Documents", use_container_width=True):
+                        clear_user_documents(st.session_state.user_email)
+                        st.session_state.vectorstore = None
+                        st.session_state.file_status = []
+                        st.session_state.uploaded_files = []
+                        st.rerun()
 
             with tab2:
                 st.header("Manage Chat")
@@ -412,6 +488,7 @@ def main():
                 st.markdown("---")
                 if st.button("🛑 Clear Conversation"):
                     st.session_state.messages = []
+                    save_user_messages(st.session_state.user_email, [])
                     st.rerun()
 
         for message in st.session_state.messages:
@@ -423,6 +500,7 @@ def main():
         else:
             if prompt := st.chat_input("Ask about your documents..."):
                 st.session_state.messages.append({"role": "user", "content": prompt})
+                save_user_messages(st.session_state.user_email, st.session_state.messages)
                 st.rerun()
 
         if st.session_state.messages and st.session_state.messages[-1]["role"] == "user":
@@ -500,6 +578,7 @@ CRITICAL RULES:
                         st.markdown(full_response)
 
                     st.session_state.messages.append({"role": "assistant", "content": full_response})
+                    save_user_messages(st.session_state.user_email, st.session_state.messages)
 
 if __name__ == '__main__':
     main()

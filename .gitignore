@@ -1,4 +1,6 @@
 .env
+global_quota.json
+user_sessions/
 __pycache__/
 *.pdf
 # Byte-compiled / optimized / DLL files
